@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.9", "3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Run unit tests
+        run: PYTHONPATH=src python3 -m unittest discover -s tests
+      - name: Run examples
+        run: |
+          PYTHONPATH=src python3 examples/pem_firewall.py
+          PYTHONPATH=src python3 examples/certificate_audit.py
+          PYTHONPATH=src python3 examples/der_firewall.py
+      - name: Run CLI smoke tests
+        run: |
+          printf '%s\n' '-----BEGIN CERTIFICATE-----' 'AQIDBA==' '-----END CERTIFICATE-----' > /tmp/pypemcage-ci.pem
+          PYTHONPATH=src python3 -m pypemcage audit /tmp/pypemcage-ci.pem --json
+          printf '0\000' > /tmp/pypemcage-ci-empty-seq.der
+          PYTHONPATH=src python3 -m pypemcage audit-der /tmp/pypemcage-ci-empty-seq.der --json
+          PYTHONPATH=src python3 -m pypemcage --version
+          printf '%s\n' 'junk' '-----BEGIN CERTIFICATE-----' 'AQIDBA==' '-----END CERTIFICATE-----' > /tmp/pypemcage-ci-smuggle.pem
+          if PYTHONPATH=src python3 -m pypemcage audit /tmp/pypemcage-ci-smuggle.pem --json; then
+            echo 'hostile PEM unexpectedly passed' >&2
+            exit 1
+          else
+            code=$?
+            if [ "$code" -ne 1 ]; then
+              echo "expected audit exit 1, got $code" >&2
+              exit 1
+            fi
+          fi
+      - name: Install build tooling
+        run: python3 -m pip install build
+      - name: Build source and wheel distributions
+        run: python3 -m build
+      - name: Verify distribution contents
+        run: python3 scripts/check_dist.py dist
