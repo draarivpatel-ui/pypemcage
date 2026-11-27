@@ -54,10 +54,10 @@ class TestPemCore(unittest.TestCase):
         self.assertEqual([block.label for block in result], ["CERTIFICATE", "PUBLIC KEY"])
 
     def test_offsets_and_lines_are_recorded(self):
-        text = "\n" + simple_pem()
+        text = simple_pem()
         result = parse_pem(text)
         block = result[0]
-        self.assertEqual(block.start_line, 2)
+        self.assertEqual(block.start_line, 1)
         self.assertGreater(block.end_offset, block.start_offset)
         self.assertEqual(text[block.start_offset:block.start_offset + 10], "-----BEGIN")
 
@@ -96,7 +96,7 @@ class TestPemCore(unittest.TestCase):
     def test_whitespace_only_rejected(self):
         report = audit_pem(" \t\r\n")
         self.assertFalse(report.safe)
-        self.assertEqual(report.findings[0].code, ERROR["PEM_EMPTY"])
+        self.assertEqual(report.findings[0].code, ERROR["PEM_OUTSIDE_TEXT"])
 
     def test_strict_utf8_rejected(self):
         report = audit_pem(b"-----BEGIN CERTIFICATE-----\nMAA=\xff\n-----END CERTIFICATE-----\n")
@@ -283,11 +283,8 @@ def _add_malformed_begin_matrix() -> None:
         def test(self, marker=marker):
             text = marker + "\nMAA=\n-----END CERTIFICATE-----\n"
             report = audit_pem(text)
-            if marker.strip(" \t") == "-----BEGIN CERTIFICATE-----":
-                self.assertTrue(report.safe)
-            else:
-                self.assertFalse(report.safe)
-                self.assertIn(report.findings[0].code, {ERROR["PEM_MALFORMED_BEGIN"], ERROR["PEM_OUTSIDE_TEXT"]})
+            self.assertFalse(report.safe)
+            self.assertIn(report.findings[0].code, {ERROR["PEM_MALFORMED_BEGIN"], ERROR["PEM_OUTSIDE_TEXT"]})
 
         setattr(TestPemCore, "test_malformed_begin_%02d" % index, test)
 

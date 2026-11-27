@@ -88,6 +88,17 @@ def dns_san(name_text: str) -> bytes:
     return extension("2.5.29.17", seq(tlv(0x82, name_text.encode("ascii"))))
 
 
+def key_usage(ca_bits) -> bytes:
+    highest = max(ca_bits)
+    byte_count = highest // 8 + 1
+    unused = byte_count * 8 - highest - 1
+    raw = bytearray(byte_count)
+    for position in ca_bits:
+        raw[position // 8] |= 1 << (7 - (position % 8))
+    value = tlv(0x03, bytes([unused]) + bytes(raw))
+    return extension("2.5.29.15", value, critical=True)
+
+
 def constraints(ca: bool, path_length=None) -> bytes:
     content = boolean(ca) if ca else b""
     if path_length is not None:
@@ -123,7 +134,7 @@ root = certificate(
     "Example Root",
     rsa_public_key(),
     365,
-    [constraints(True, path_length=0)],
+    [constraints(True, path_length=0), key_usage((5, 6))],
 )
 
 leaf_report = audit_certificate(leaf)

@@ -28,6 +28,8 @@ OID_BASIC_CONSTRAINTS = "2.5.29.19"
 OID_SAN = "2.5.29.17"
 OID_AIA = "1.3.6.1.5.5.7.1.1"
 OID_CRLDP = "2.5.29.31"
+OID_KEY_USAGE = "2.5.29.15"
+OID_EXT_KEY_USAGE = "2.5.29.37"
 OID_OCSP = "1.3.6.1.5.5.7.48.1"
 OID_CA_ISSUERS = "1.3.6.1.5.5.7.48.2"
 
@@ -192,6 +194,23 @@ def san_extension(dns_names: Sequence[str] = (), ips: Sequence[bytes] = (), crit
     return seq(oid(OID_SAN), boolean(critical) if critical else b"", octet_string(value))
 
 
+def key_usage_extension(bit_positions, critical: bool = True) -> bytes:
+    positions = sorted(set(bit_positions))
+    highest = max(positions)
+    byte_count = highest // 8 + 1
+    unused = byte_count * 8 - highest - 1
+    raw = bytearray(byte_count)
+    for position in positions:
+        raw[position // 8] |= 1 << (7 - (position % 8))
+    value = bit_string(bytes(raw), unused)
+    return seq(oid(OID_KEY_USAGE), boolean(critical) if critical else b"", octet_string(value))
+
+
+def eku_extension(purpose_oids, critical: bool = False) -> bytes:
+    value = seq(*(oid(item) for item in purpose_oids))
+    return seq(oid(OID_EXT_KEY_USAGE), boolean(critical) if critical else b"", octet_string(value))
+
+
 def basic_constraints(ca: bool, path_length: Optional[int] = None, critical: bool = True) -> bytes:
     content = boolean(ca) if ca else b""
     if path_length is not None:
@@ -299,4 +318,9 @@ def default_ca(cn: str = "Test Root", **overrides) -> bytes:
         "not_after": FIXED_NOW + timedelta(days=365),
     }
     options.update(overrides)
+    extensions = list(options.get("extensions", ()))
+    key_usage_marker = oid(OID_KEY_USAGE)
+    if not any(key_usage_marker in extension for extension in extensions):
+        extensions.append(key_usage_extension((5, 6), critical=True))
+    options["extensions"] = extensions
     return make_cert(**options)

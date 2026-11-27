@@ -291,6 +291,12 @@ class CertificateInfo:
     path_length: Optional[int]
     basic_constraints_present: bool
     basic_constraints_critical: bool
+    key_usage_present: bool
+    key_usage_critical: bool
+    key_usage: Tuple[str, ...]
+    extended_key_usage_present: bool
+    extended_key_usage_critical: bool
+    extended_key_usage: Tuple[str, ...]
     extensions: Tuple[CertificateExtension, ...]
     san_dns: Tuple[str, ...]
     san_ips: Tuple[str, ...]
@@ -300,6 +306,8 @@ class CertificateInfo:
     def __post_init__(self) -> None:
         object.__setattr__(self, "issuer_der", bytes(self.issuer_der))
         object.__setattr__(self, "subject_der", bytes(self.subject_der))
+        object.__setattr__(self, "key_usage", tuple(self.key_usage))
+        object.__setattr__(self, "extended_key_usage", tuple(self.extended_key_usage))
         object.__setattr__(self, "extensions", tuple(self.extensions))
         object.__setattr__(self, "san_dns", tuple(self.san_dns))
         object.__setattr__(self, "san_ips", tuple(self.san_ips))
@@ -321,6 +329,12 @@ class CertificateInfo:
             "path_length": self.path_length,
             "basic_constraints_present": self.basic_constraints_present,
             "basic_constraints_critical": self.basic_constraints_critical,
+            "key_usage_present": self.key_usage_present,
+            "key_usage_critical": self.key_usage_critical,
+            "key_usage": list(self.key_usage),
+            "extended_key_usage_present": self.extended_key_usage_present,
+            "extended_key_usage_critical": self.extended_key_usage_critical,
+            "extended_key_usage": list(self.extended_key_usage),
             "extensions": [extension.to_dict() for extension in self.extensions],
             "san_dns": list(self.san_dns),
             "san_ips": list(self.san_ips),

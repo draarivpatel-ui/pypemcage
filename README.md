@@ -19,20 +19,29 @@ parser, trust store, database, or secret-bearing service.
   errors never echo private key material or Base64 payload lines.
 - ASN.1 DER parser bombs and non-canonical encodings, including deep nesting,
   node floods, indefinite lengths, non-minimal lengths, trailing garbage,
-  malformed OIDs, bad BOOLEAN values, INTEGER sign padding, and BIT STRING
-  padding attacks.
+  malformed OIDs, bad BOOLEAN values, INTEGER sign padding, BIT STRING
+  padding attacks, reserved universal tags, malformed restricted strings, and
+  non-canonical REAL values.
 - Weak certificate cryptography, including MD2, MD5, SHA-1, RSA keys below
   2048 bits, small or even RSA exponents, DSA keys, unknown algorithms, and
   disallowed elliptic curves.
 - X.509 validity and constraint abuse, including expired, not yet valid,
-  inverted, very long lived leaf, legacy version, duplicate extension, missing
-  SAN, dangerous wildcard, loopback or private IP SAN, and cloud metadata IP
-  cases.
+  inverted, very long lived leaf, legacy version, duplicate extension, unknown
+  critical extension, BasicConstraints, KeyUsage, and ExtendedKeyUsage misuse,
+  missing SAN, dangerous wildcard, loopback or private IP SAN, and cloud
+  metadata IP cases.
+- Distinguished name injection and ambiguity, including NUL, CRLF, bidi and
+  other Unicode format characters in string attributes, malformed string
+  encodings, duplicate commonName attributes, non-canonical RDN ordering, and
+  invalid unique identifier fields.
 - SSRF hints in Authority Information Access and CRL Distribution Points,
-  including loopback, private, internal, cleartext, and cloud metadata URLs.
+  including loopback, private, internal, cleartext, cloud metadata URLs,
+  userinfo confusion, encoded control characters, nonstandard numeric IPv4
+  forms, and IPv6 transition addresses.
 - Chain ordering errors, duplicate certificates, non-CA intermediates,
-  pathLenConstraint violations, unexpected self-signed leaf certificates, and
-  incomplete chains when the policy disallows them.
+  pathLenConstraint violations, unexpected self-signed leaf certificates,
+  incomplete chains when the policy disallows them, and unbounded consumption
+  of lazy chain iterables before the chain length budget is enforced.
 
 ## Install for development
 

@@ -84,9 +84,9 @@ class TestAdversarialRegressions(unittest.TestCase):
         report = audit_pem(text, policy=policy)
         self.assertEqual(report.findings[0].code, ERROR["PEM_NONCANONICAL_LINE"])
 
-    def test_pem_ascii_whitespace_around_boundaries_accepted(self):
+    def test_pem_ascii_whitespace_around_boundaries_rejected(self):
         text = " \t-----BEGIN CERTIFICATE----- \t\nMAA=\n \t-----END CERTIFICATE----- \t\n"
-        self.assertTrue(audit_pem(text).safe)
+        self.assertFalse(audit_pem(text).safe)
 
     def test_pem_unicode_space_before_boundary_rejected(self):
         report = audit_pem("\u2003-----BEGIN CERTIFICATE-----\nMAA=\n-----END CERTIFICATE-----\n")

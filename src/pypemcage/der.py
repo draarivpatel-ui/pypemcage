@@ -10,8 +10,8 @@ from .errors import PemCageError
 from .model import DerAuditReport, DerNode, DerParseResult, PemCageFinding
 from .policy import PemPolicy, STRICT_POLICY
 
-_UNIVERSAL_PRIMITIVE_TAGS = frozenset((1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30))
-_UNIVERSAL_CONSTRUCTED_TAGS = frozenset((16, 17))
+_UNIVERSAL_PRIMITIVE_TAGS = frozenset((1, 2, 3, 4, 5, 6, 7, 9, 10, 12, 13, 14, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 30))
+_UNIVERSAL_CONSTRUCTED_TAGS = frozenset((8, 11, 16, 17, 29))
 
 
 def _policy(policy: Optional[PemPolicy]) -> PemPolicy:
@@ -127,6 +127,124 @@ def _validate_oid_content(content: bytes, offset: int) -> None:
         raise PemCageError(ERROR["DER_OID_MALFORMED"], "DER OID second arc is invalid for the first arc", offset)
 
 
+def _validate_relative_oid_content(content: bytes, offset: int) -> None:
+    in_progress = False
+    leading_position = offset
+    for index, octet in enumerate(content):
+        if not in_progress:
+            leading_position = offset + index
+            if octet == 0x80:
+                raise PemCageError(ERROR["DER_OID_MALFORMED"], "DER RELATIVE-OID subidentifier is not minimally encoded", leading_position)
+        in_progress = bool(octet & 0x80)
+    if in_progress:
+        raise PemCageError(ERROR["DER_OID_MALFORMED"], "DER RELATIVE-OID subidentifier is truncated", leading_position)
+
+
+def _minimal_signed_exponent(raw: bytes) -> bool:
+    if len(raw) <= 1:
+        return True
+    if raw[0] == 0x00 and not (raw[1] & 0x80):
+        return False
+    if raw[0] == 0xFF and (raw[1] & 0x80):
+        return False
+    return True
+
+
+def _validate_decimal_real_content(content: bytes, offset: int) -> None:
+    if len(content) < 6 or content[0] != 0x03:
+        raise PemCageError(ERROR["DER_REAL_NONCANONICAL"], "DER decimal REAL must use canonical NR3 form", offset)
+    start = 2 if len(content) > 1 and content[1] == 0x2D else 1
+    cursor = start
+    while cursor < len(content) and 0x30 <= content[cursor] <= 0x39:
+        cursor += 1
+    dot = cursor
+    if dot <= start or dot + 2 >= len(content):
+        raise PemCageError(ERROR["DER_REAL_NONCANONICAL"], "DER decimal REAL mantissa is malformed", offset)
+    if content[start] == 0x30 or content[dot - 1] == 0x30:
+        raise PemCageError(ERROR["DER_REAL_NONCANONICAL"], "DER decimal REAL mantissa is not canonical", offset)
+    if content[dot] != 0x2E or content[dot + 1] != 0x45:
+        raise PemCageError(ERROR["DER_REAL_NONCANONICAL"], "DER decimal REAL must use a full stop and uppercase exponent mark", offset)
+    exponent = dot + 2
+    if exponent + 2 == len(content) and content[exponent:exponent + 2] == b"+0":
+        return
+    if exponent >= len(content) or content[exponent] in (0x2B, 0x30):
+        raise PemCageError(ERROR["DER_REAL_NONCANONICAL"], "DER decimal REAL exponent is not canonical", offset)
+    cursor = exponent + 1 if content[exponent] == 0x2D else exponent
+    if cursor >= len(content) or not 0x31 <= content[cursor] <= 0x39:
+        raise PemCageError(ERROR["DER_REAL_NONCANONICAL"], "DER decimal REAL exponent is malformed", offset)
+    while cursor < len(content):
+        if not 0x30 <= content[cursor] <= 0x39:
+            raise PemCageError(ERROR["DER_REAL_NONCANONICAL"], "DER decimal REAL exponent is malformed", offset)
+        cursor += 1
+
+
+def _validate_real_content(content: bytes, offset: int) -> None:
+    if not content:
+        return
+    if len(content) == 1 and content[0] in (0x40, 0x41, 0x42, 0x43):
+        return
+    first = content[0]
+    if not (first & 0x80):
+        if first & 0x40:
+            raise PemCageError(ERROR["DER_REAL_NONCANONICAL"], "DER REAL special value is malformed", offset)
+        _validate_decimal_real_content(content, offset)
+        return
+    if first & 0x30 or first & 0x0C:
+        raise PemCageError(ERROR["DER_REAL_NONCANONICAL"], "DER binary REAL must use base two without scaling", offset)
+    form = first & 0x03
+    if form == 3:
+        if len(content) < 3:
+            raise PemCageError(ERROR["DER_REAL_NONCANONICAL"], "DER binary REAL long exponent is truncated", offset)
+        exponent_length = content[1]
+        if exponent_length <= 3:
+            raise PemCageError(ERROR["DER_REAL_NONCANONICAL"], "DER binary REAL exponent length is not minimal", offset)
+        exponent_offset = 2
+    else:
+        exponent_length = form + 1
+        exponent_offset = 1
+    exponent_end = exponent_offset + exponent_length
+    if exponent_length == 0 or exponent_end >= len(content):
+        raise PemCageError(ERROR["DER_REAL_NONCANONICAL"], "DER binary REAL exponent or mantissa is missing", offset)
+    exponent = content[exponent_offset:exponent_end]
+    if not _minimal_signed_exponent(exponent):
+        raise PemCageError(ERROR["DER_REAL_NONCANONICAL"], "DER binary REAL exponent is not minimally encoded", offset)
+    mantissa = content[exponent_end:]
+    if not mantissa or mantissa[0] == 0 or not (mantissa[-1] & 1):
+        raise PemCageError(ERROR["DER_REAL_NONCANONICAL"], "DER binary REAL mantissa is not canonical", offset)
+
+
+def _validate_string_content(content: bytes, offset: int, tag: int) -> None:
+    if tag == 12:
+        try:
+            content.decode("utf-8", "strict")
+        except UnicodeDecodeError as error:
+            raise PemCageError(ERROR["DER_STRING_MALFORMED"], "DER UTF8String is not valid UTF-8", offset) from error
+    elif tag == 18:
+        if any(octet not in b"0123456789 " for octet in content):
+            raise PemCageError(ERROR["DER_STRING_MALFORMED"], "DER NumericString contains a forbidden character", offset)
+    elif tag == 19:
+        allowed = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 '()+,-./:=?"
+        if any(octet not in allowed for octet in content):
+            raise PemCageError(ERROR["DER_STRING_MALFORMED"], "DER PrintableString contains a forbidden character", offset)
+    elif tag == 26:
+        if any(octet < 0x20 or octet > 0x7E for octet in content):
+            raise PemCageError(ERROR["DER_STRING_MALFORMED"], "DER VisibleString contains a non-visible character", offset)
+    elif tag == 28:
+        if len(content) % 4:
+            raise PemCageError(ERROR["DER_STRING_MALFORMED"], "DER UniversalString length is not a multiple of four", offset)
+        for position in range(0, len(content), 4):
+            codepoint = int.from_bytes(content[position:position + 4], "big")
+            if codepoint > 0x10FFFF or 0xD800 <= codepoint <= 0xDFFF:
+                raise PemCageError(ERROR["DER_STRING_MALFORMED"], "DER UniversalString contains an invalid code point", offset)
+    elif tag == 30:
+        if len(content) % 2:
+            raise PemCageError(ERROR["DER_STRING_MALFORMED"], "DER BMPString length is not a multiple of two", offset)
+        for position in range(0, len(content), 2):
+            codepoint = int.from_bytes(content[position:position + 2], "big")
+            if 0xD800 <= codepoint <= 0xDFFF:
+                raise PemCageError(ERROR["DER_STRING_MALFORMED"], "DER BMPString contains a surrogate code point", offset)
+
+
 def _validate_time_content(content: bytes, offset: int, generalized: bool) -> None:
     expected = 15 if generalized else 13
     if len(content) != expected or not content.endswith(b"Z"):
@@ -153,8 +271,10 @@ def _validate_universal_node(node: DerNode) -> None:
     if not node.universal:
         return
     tag = node.tag_number
+    if tag in (0, 15) or tag > 30 or tag not in (_UNIVERSAL_PRIMITIVE_TAGS | _UNIVERSAL_CONSTRUCTED_TAGS):
+        raise PemCageError(ERROR["DER_TYPE_MISMATCH"], "DER universal tag is reserved or unassigned", node.offset)
     if tag in _UNIVERSAL_CONSTRUCTED_TAGS and not node.constructed:
-        raise PemCageError(ERROR["DER_TYPE_MISMATCH"], "DER SEQUENCE or SET uses primitive encoding", node.offset)
+        raise PemCageError(ERROR["DER_TYPE_MISMATCH"], "DER universal constructed type uses primitive encoding", node.offset)
     if tag not in _UNIVERSAL_CONSTRUCTED_TAGS and node.constructed:
         raise PemCageError(ERROR["DER_TYPE_MISMATCH"], "DER universal primitive type uses constructed encoding", node.offset)
     if node.constructed:
@@ -180,8 +300,14 @@ def _validate_universal_node(node: DerNode) -> None:
             raise PemCageError(ERROR["DER_TYPE_MISMATCH"], "DER NULL must have zero length", node.offset)
     elif tag == 6:
         _validate_oid_content(content, node.offset)
+    elif tag == 9:
+        _validate_real_content(content, node.offset)
     elif tag == 10:
         _validate_integer_content(content, node.offset, enumerated=True)
+    elif tag == 13:
+        _validate_relative_oid_content(content, node.offset)
+    elif tag in (12, 18, 19, 26, 28, 30):
+        _validate_string_content(content, node.offset, tag)
     elif tag == 23:
         _validate_time_content(content, node.offset, generalized=False)
     elif tag == 24:

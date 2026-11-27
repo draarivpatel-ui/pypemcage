@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import ipaddress
+import unicodedata
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable, List, Mapping, Optional, Sequence, Tuple
 from urllib.parse import urlsplit
@@ -32,6 +33,12 @@ OID_BASIC_CONSTRAINTS = "2.5.29.19"
 OID_SUBJECT_ALT_NAME = "2.5.29.17"
 OID_AUTHORITY_INFO_ACCESS = "1.3.6.1.5.5.7.1.1"
 OID_CRL_DISTRIBUTION_POINTS = "2.5.29.31"
+OID_KEY_USAGE = "2.5.29.15"
+OID_EXT_KEY_USAGE = "2.5.29.37"
+OID_ANY_EXTENDED_KEY_USAGE = "2.5.29.37.0"
+OID_TLS_SERVER_AUTH = "1.3.6.1.5.5.7.3.1"
+OID_TLS_CLIENT_AUTH = "1.3.6.1.5.5.7.3.2"
+OID_COMMON_NAME = "2.5.4.3"
 
 _SIGNATURE_NAMES = {
     "1.2.840.113549.1.1.2": "md2WithRSAEncryption",
@@ -87,6 +94,27 @@ _INTERNAL_SUFFIXES = (
     ".local", ".internal", ".lan", ".corp", ".home", ".intranet", ".test", ".localhost"
 )
 _METADATA_IPS = frozenset(("169.254.169.254", "169.254.170.23"))
+_KEY_USAGE_NAMES = (
+    "digital_signature",
+    "non_repudiation",
+    "key_encipherment",
+    "data_encipherment",
+    "key_agreement",
+    "key_cert_sign",
+    "crl_sign",
+    "encipher_only",
+    "decipher_only",
+)
+_TLS_LEAF_KEY_USAGE_BITS = frozenset((0, 2, 4))
+_PROCESSED_EXTENSION_OIDS = frozenset((
+    OID_BASIC_CONSTRAINTS,
+    OID_SUBJECT_ALT_NAME,
+    OID_AUTHORITY_INFO_ACCESS,
+    OID_CRL_DISTRIBUTION_POINTS,
+    OID_KEY_USAGE,
+    OID_EXT_KEY_USAGE,
+))
+_DIRECTORY_STRING_TAGS = frozenset((12, 19, 20, 28, 30))
 _OID_MGF1 = "1.2.840.113549.1.1.8"
 _HASH_DIGEST_LENGTHS = {
     "2.16.840.1.101.3.4.2.1": 32,
@@ -158,7 +186,9 @@ def _certificate_from_pem_object(source: object, policy: PemPolicy) -> bytes:
             block.start_offset,
             {"label": block.label},
         )
-    return bytes(block.der)
+    der = bytes(block.der)
+    _reject_private_key_der(der)
+    return der
 
 
 def _detect_pem_bytes(source: object, policy: PemPolicy) -> bool:
@@ -192,6 +222,78 @@ def _detect_pem_bytes(source: object, policy: PemPolicy) -> bool:
         raise PemCageError(ERROR["INPUT_RELEASED"], "bytes-like input could not be inspected safely") from error
 
 
+def _integer_value_bytes(node: DerNode) -> Optional[bytes]:
+    if node.tag_class == 0 and node.tag_number == 2 and not node.constructed:
+        return node.content
+    return None
+
+
+def _private_key_der_kind(der: bytes) -> Optional[str]:
+    try:
+        parsed = parse_der(der)
+    except PemCageError:
+        return None
+    root = parsed.root
+    if root.tag_class != 0 or root.tag_number != 16 or not root.constructed:
+        return None
+    children = root.children
+    integer_positions = [_integer_value_bytes(child) for child in children]
+    if len(children) in (9, 10) and all(item is not None for item in integer_positions[:9]):
+        version = int.from_bytes(integer_positions[0] or b"\x00", "big")
+        if version in (0, 1):
+            return "pkcs1-rsa-private-key"
+    if len(children) in (6, 7) and all(item is not None for item in integer_positions):
+        version = int.from_bytes(integer_positions[0] or b"\x00", "big")
+        if version == 0:
+            return "dsa-private-key"
+    if len(children) in (2, 3, 4) and _integer_value_bytes(children[0]) == b"\x01":
+        private_key_node = children[1]
+        if private_key_node.tag_class == 0 and private_key_node.tag_number == 4 and not private_key_node.constructed and len(private_key_node.content) in (32, 48, 66):
+            return "sec1-ec-private-key"
+    if len(children) in (3, 4):
+        version = _integer_value_bytes(children[0])
+        algorithm_node = children[1]
+        if (
+            version in (b"\x00", b"\x01")
+            and algorithm_node.tag_class == 0
+            and algorithm_node.tag_number == 16
+            and algorithm_node.constructed
+            and len(algorithm_node.children) >= 1
+            and algorithm_node.children[0].tag_class == 0
+            and algorithm_node.children[0].tag_number == 6
+            and children[2].tag_class == 0
+            and children[2].tag_number == 4
+            and not children[2].constructed
+        ):
+            return "pkcs8-private-key"
+    if len(children) == 2:
+        algorithm_node = children[0]
+        if (
+            algorithm_node.tag_class == 0
+            and algorithm_node.tag_number == 16
+            and algorithm_node.constructed
+            and algorithm_node.children
+            and algorithm_node.children[0].tag_class == 0
+            and algorithm_node.children[0].tag_number == 6
+            and children[1].tag_class == 0
+            and children[1].tag_number == 4
+            and not children[1].constructed
+        ):
+            return "encrypted-pkcs8-private-key"
+    return None
+
+
+def _reject_private_key_der(der: bytes) -> None:
+    kind = _private_key_der_kind(der)
+    if kind is not None:
+        raise PemCageError(
+            ERROR["X509_PRIVATE_KEY_MATERIAL"],
+            "private key material is not accepted in a certificate input",
+            None,
+            {"structure": kind},
+        )
+
+
 def _certificate_der(source: object, policy: PemPolicy) -> bytes:
     if type(source) is PemBlock:
         if source.label not in ("CERTIFICATE", "TRUSTED CERTIFICATE"):
@@ -203,7 +305,9 @@ def _certificate_der(source: object, policy: PemPolicy) -> bytes:
             )
         if len(source.der) > policy.max_block_bytes:
             raise PemCageError(ERROR["MAX_BLOCK_BYTES"], "certificate exceeds max_block_bytes")
-        return bytes(source.der)
+        der = bytes(source.der)
+        _reject_private_key_der(der)
+        return der
     if type(source) is str:
         return _certificate_from_pem_object(source, policy)
     if type(source) in (bytes, bytearray, memoryview):
@@ -212,6 +316,7 @@ def _certificate_der(source: object, policy: PemPolicy) -> bytes:
         from ._input import coerce_bytes
 
         raw, _count = coerce_bytes(source, policy.max_block_bytes)
+        _reject_private_key_der(raw)
         return raw
     raise PemCageError(
         ERROR["INVALID_INPUT"],
@@ -344,14 +449,133 @@ def _parse_basic_constraints(extension: CertificateExtension) -> Tuple[bool, Opt
     path_length: Optional[int] = None
     index = 0
     if index < len(root.children) and root.children[index].tag_number == 1 and root.children[index].universal:
+        if root.children[index].content == b"\x00":
+            raise PemCageError(ERROR["X509_MALFORMED"], "BasicConstraints encodes the default cA FALSE value", root.children[index].offset)
         is_ca = root.children[index].content == b"\xff"
         index += 1
     if index < len(root.children):
         path_length = _signed_integer(root.children[index], "pathLenConstraint")
         index += 1
+        if not is_ca:
+            raise PemCageError(ERROR["X509_MALFORMED"], "pathLenConstraint is present without cA TRUE", root.offset)
     if index != len(root.children):
         raise PemCageError(ERROR["X509_MALFORMED"], "BasicConstraints has an unexpected field", root.offset)
     return is_ca, path_length
+
+
+def _parse_key_usage_extension(extension: CertificateExtension) -> Tuple[str, ...]:
+    try:
+        parsed = parse_der(extension.value)
+    except PemCageError as error:
+        raise PemCageError(ERROR["X509_MALFORMED"], "KeyUsage extension is not valid DER") from error
+    root = parsed.root
+    _require_type(root, 0, 3, False, "KeyUsage")
+    content = root.content
+    if len(content) < 2 or len(content) > 3:
+        raise PemCageError(ERROR["X509_MALFORMED"], "KeyUsage must contain between one and nine named bits", root.offset)
+    unused = content[0]
+    bit_count = 8 * (len(content) - 1) - unused
+    if bit_count < 1 or bit_count > 9:
+        raise PemCageError(ERROR["X509_MALFORMED"], "KeyUsage bit string has an invalid named bit length", root.offset)
+    positions = []
+    for position in range(bit_count):
+        byte = content[1 + position // 8]
+        if byte & (1 << (7 - position % 8)):
+            positions.append(position)
+    if any(position >= len(_KEY_USAGE_NAMES) for position in positions):
+        raise PemCageError(ERROR["X509_MALFORMED"], "KeyUsage asserts an unassigned bit", root.offset)
+    if positions:
+        minimum_bytes = max(positions) // 8 + 1
+        if len(content) - 1 != minimum_bytes:
+            raise PemCageError(ERROR["X509_MALFORMED"], "KeyUsage has non-minimal trailing zero octets", root.offset)
+    return tuple(_KEY_USAGE_NAMES[position] for position in positions)
+
+
+def _parse_extended_key_usage_extension(extension: CertificateExtension) -> Tuple[str, ...]:
+    try:
+        parsed = parse_der(extension.value)
+    except PemCageError as error:
+        raise PemCageError(ERROR["X509_MALFORMED"], "ExtendedKeyUsage extension is not valid DER") from error
+    root = _require_sequence(parsed.root, "ExtendedKeyUsage")
+    if not root.children:
+        raise PemCageError(ERROR["X509_MALFORMED"], "ExtendedKeyUsage must contain at least one purpose OID", root.offset)
+    purposes = []
+    for child in root.children:
+        _require_type(child, 0, 6, False, "ExtendedKeyUsage purpose OID")
+        purposes.append(_decode_oid_content(child.content))
+    if len(set(purposes)) != len(purposes):
+        raise PemCageError(ERROR["X509_MALFORMED"], "ExtendedKeyUsage contains a duplicate purpose OID", root.offset)
+    return tuple(purposes)
+
+
+def _decode_directory_text(node: DerNode) -> str:
+    try:
+        if node.tag_number == 12:
+            return node.content.decode("utf-8", "strict")
+        if node.tag_number == 19:
+            return node.content.decode("ascii", "strict")
+        if node.tag_number == 20:
+            if any(octet >= 0x80 for octet in node.content):
+                raise PemCageError(ERROR["X509_NAME_MALFORMED"], "TeletexString name attribute uses opaque non-ASCII octets", node.offset)
+            return node.content.decode("ascii", "strict")
+        if node.tag_number == 28:
+            return node.content.decode("utf-32-be", "strict")
+        if node.tag_number == 30:
+            return node.content.decode("utf-16-be", "strict")
+    except UnicodeDecodeError as error:
+        raise PemCageError(ERROR["X509_NAME_MALFORMED"], "directory name string cannot be decoded", node.offset) from error
+    raise PemCageError(ERROR["X509_NAME_MALFORMED"], "directory name attribute is not a supported DirectoryString", node.offset)
+
+
+def _validate_name_text(text: str, node: DerNode) -> None:
+    for character in text:
+        codepoint = ord(character)
+        category = unicodedata.category(character)
+        if category in ("Cc", "Cf") or codepoint in (0x7F, 0x2028, 0x2029):
+            raise PemCageError(ERROR["X509_NAME_MALFORMED"], "directory name contains a control, format, or line injection character", node.offset)
+
+
+def _validate_directory_name(node: DerNode, role: str) -> None:
+    _require_sequence(node, role + " name")
+    if not node.children:
+        if role == "issuer":
+            raise PemCageError(ERROR["X509_NAME_MALFORMED"], "issuer name is empty", node.offset)
+        return
+    common_names = 0
+    for rdn in node.children:
+        _require_type(rdn, 0, 17, True, role + " RDN")
+        if not rdn.children:
+            raise PemCageError(ERROR["X509_NAME_MALFORMED"], role + " contains an empty RDN", rdn.offset)
+        encodings = [rdn.buffer[child.offset:child.end] for child in rdn.children]
+        if encodings != sorted(encodings):
+            raise PemCageError(ERROR["X509_NAME_MALFORMED"], role + " RDN attributes are not in canonical DER order", rdn.offset)
+        for attribute in rdn.children:
+            _require_sequence(attribute, role + " attribute")
+            if len(attribute.children) != 2:
+                raise PemCageError(ERROR["X509_NAME_MALFORMED"], role + " attribute must contain type and value", attribute.offset)
+            type_node = attribute.children[0]
+            _require_type(type_node, 0, 6, False, role + " attribute type")
+            attribute_oid = _decode_oid_content(type_node.content)
+            value_node = attribute.children[1]
+            if attribute_oid == OID_COMMON_NAME:
+                common_names += 1
+                if not value_node.universal or value_node.constructed or value_node.tag_number not in _DIRECTORY_STRING_TAGS:
+                    raise PemCageError(ERROR["X509_NAME_MALFORMED"], "commonName is not a DirectoryString", value_node.offset)
+            if value_node.universal and not value_node.constructed and value_node.tag_number in _DIRECTORY_STRING_TAGS:
+                _validate_name_text(_decode_directory_text(value_node), value_node)
+    if common_names > 1:
+        raise PemCageError(ERROR["X509_NAME_MALFORMED"], role + " contains duplicate commonName attributes", node.offset)
+
+
+def _validate_context_bit_string(node: DerNode, name: str) -> None:
+    content = node.content
+    if not content:
+        raise PemCageError(ERROR["X509_MALFORMED"], name + " bit string is empty", node.offset)
+    unused = content[0]
+    if unused > 7 or (len(content) == 1 and unused != 0):
+        raise PemCageError(ERROR["X509_MALFORMED"], name + " bit string has invalid padding", node.offset)
+    if unused and len(content) > 1 and (content[-1] & ((1 << unused) - 1)) != 0:
+        raise PemCageError(ERROR["X509_MALFORMED"], name + " bit string padding bits are not zero", node.offset)
 
 
 def _decode_public_key(spki: DerNode) -> Tuple[str, str, int, Optional[int], Optional[str], bytes]:
@@ -451,14 +675,17 @@ def _decode_certificate(root: DerNode, der: bytes) -> Tuple[CertificateInfo, str
 
     if len(tbs.children) < index + 6:
         raise PemCageError(ERROR["X509_MALFORMED"], "TBSCertificate is missing required fields", tbs.offset)
-    serial = _positive_integer(tbs.children[index], "certificate serial number")
+    serial_node = tbs.children[index]
+    if serial_node.tag_class == 0 and serial_node.tag_number == 2 and len(serial_node.content) > 20:
+        raise PemCageError(ERROR["X509_SERIAL_INVALID"], "certificate serial number exceeds twenty octets", serial_node.offset)
+    serial = _positive_integer(serial_node, "certificate serial number")
     if serial <= 0:
-        raise PemCageError(ERROR["X509_SERIAL_INVALID"], "certificate serial number must be positive", tbs.children[index].offset)
+        raise PemCageError(ERROR["X509_SERIAL_INVALID"], "certificate serial number must be positive", serial_node.offset)
     index += 1
     inner_signature_oid, inner_parameters = _parse_algorithm_identifier(tbs.children[index], "TBS signature algorithm")
     index += 1
     issuer_node = tbs.children[index]
-    _require_sequence(issuer_node, "issuer name")
+    _validate_directory_name(issuer_node, "issuer")
     index += 1
     validity_node = tbs.children[index]
     _require_sequence(validity_node, "validity")
@@ -468,7 +695,7 @@ def _decode_certificate(root: DerNode, der: bytes) -> Tuple[CertificateInfo, str
     not_after = _parse_x509_time(validity_node.children[1])
     index += 1
     subject_node = tbs.children[index]
-    _require_sequence(subject_node, "subject name")
+    _validate_directory_name(subject_node, "subject")
     index += 1
     spki = tbs.children[index]
     key_oid, key_name, key_bits, exponent, curve_oid, _key_bytes = _decode_public_key(spki)
@@ -476,9 +703,16 @@ def _decode_certificate(root: DerNode, der: bytes) -> Tuple[CertificateInfo, str
 
     extensions: List[CertificateExtension] = []
     extension_node: Optional[DerNode] = None
+    unique_identifier_tags = set()
     while index < len(tbs.children):
         optional = tbs.children[index]
         if optional.context_specific and optional.tag_number in (1, 2) and not optional.constructed:
+            if optional.tag_number in unique_identifier_tags or extension_node is not None or (optional.tag_number == 1 and 2 in unique_identifier_tags):
+                raise PemCageError(ERROR["X509_MALFORMED"], "TBSCertificate unique identifier fields are duplicated or out of order", optional.offset)
+            if version < 2:
+                raise PemCageError(ERROR["X509_MALFORMED"], "X.509 v1 certificate contains a v2 unique identifier", optional.offset)
+            _validate_context_bit_string(optional, "unique identifier")
+            unique_identifier_tags.add(optional.tag_number)
             index += 1
             continue
         if optional.context_specific and optional.tag_number == 3 and optional.constructed:
@@ -504,6 +738,12 @@ def _decode_certificate(root: DerNode, der: bytes) -> Tuple[CertificateInfo, str
     basic_critical = False
     san_dns: List[str] = []
     san_ips: List[str] = []
+    key_usage_present = False
+    key_usage_critical = False
+    key_usage: Tuple[str, ...] = tuple()
+    extended_key_usage_present = False
+    extended_key_usage_critical = False
+    extended_key_usage: Tuple[str, ...] = tuple()
     for extension in extensions:
         if extension.oid == OID_BASIC_CONSTRAINTS and not basic_present:
             basic_present = True
@@ -513,6 +753,14 @@ def _decode_certificate(root: DerNode, der: bytes) -> Tuple[CertificateInfo, str
             dns_names, ip_names = _parse_san_extension(extension)
             san_dns.extend(dns_names)
             san_ips.extend(ip_names)
+        elif extension.oid == OID_KEY_USAGE and not key_usage_present:
+            key_usage_present = True
+            key_usage_critical = extension.critical
+            key_usage = _parse_key_usage_extension(extension)
+        elif extension.oid == OID_EXT_KEY_USAGE and not extended_key_usage_present:
+            extended_key_usage_present = True
+            extended_key_usage_critical = extension.critical
+            extended_key_usage = _parse_extended_key_usage_extension(extension)
 
     fingerprint = hashlib.sha256(der).hexdigest()
     return CertificateInfo(
@@ -533,6 +781,12 @@ def _decode_certificate(root: DerNode, der: bytes) -> Tuple[CertificateInfo, str
         path_length=path_length,
         basic_constraints_present=basic_present,
         basic_constraints_critical=basic_critical,
+        key_usage_present=key_usage_present,
+        key_usage_critical=key_usage_critical,
+        key_usage=key_usage,
+        extended_key_usage_present=extended_key_usage_present,
+        extended_key_usage_critical=extended_key_usage_critical,
+        extended_key_usage=extended_key_usage,
         extensions=tuple(extensions),
         san_dns=tuple(san_dns),
         san_ips=tuple(san_ips),
@@ -603,6 +857,9 @@ def _crl_uris(extension: CertificateExtension) -> Tuple[str, ...]:
 
 def _ip_is_dangerous(address: ipaddress._BaseAddress) -> bool:  # type: ignore[attr-defined]
     text = str(address)
+    if isinstance(address, ipaddress.IPv6Address):
+        if address.ipv4_mapped is not None or address.sixtofour is not None or address.teredo is not None:
+            return True
     return bool(
         text in _METADATA_IPS
         or address.is_loopback
@@ -614,45 +871,75 @@ def _ip_is_dangerous(address: ipaddress._BaseAddress) -> bool:  # type: ignore[a
     )
 
 
-def _parse_ip_literal(host: str) -> Optional[ipaddress._BaseAddress]:  # type: ignore[attr-defined]
-    candidate = host.strip().strip("[]")
+def _numeric_ip_component(part: str) -> Tuple[Optional[int], bool]:
     try:
-        return ipaddress.ip_address(candidate)
+        if part.lower().startswith("0x"):
+            if len(part) <= 2:
+                return None, True
+            return int(part[2:], 16), True
+        if len(part) > 1 and part.startswith("0"):
+            if any(character not in "01234567" for character in part):
+                return None, True
+            return int(part, 8), True
+        if part.isdigit():
+            return int(part, 10), True
+    except (ValueError, OverflowError):
+        return None, True
+    return None, False
+
+
+def _parse_numeric_ipv4(candidate: str) -> Tuple[Optional[ipaddress.IPv4Address], bool]:
+    parts = candidate.split(".")
+    values = []
+    ip_like = True
+    for part in parts:
+        value, numeric = _numeric_ip_component(part)
+        if not numeric:
+            ip_like = False
+            break
+        values.append(value)
+    if not ip_like or not 1 <= len(parts) <= 4:
+        return None, False
+    if any(value is None for value in values):
+        return None, True
+    numbers = [int(value) for value in values]
+    try:
+        if len(numbers) == 4:
+            if all(0 <= part <= 255 for part in numbers):
+                return ipaddress.IPv4Address((numbers[0] << 24) | (numbers[1] << 16) | (numbers[2] << 8) | numbers[3]), True
+        elif len(numbers) == 3:
+            if all(0 <= part <= 255 for part in numbers[:2]) and 0 <= numbers[2] <= 0xFFFF:
+                return ipaddress.IPv4Address((numbers[0] << 24) | (numbers[1] << 16) | numbers[2]), True
+        elif len(numbers) == 2:
+            if 0 <= numbers[0] <= 255 and 0 <= numbers[1] <= 0xFFFFFF:
+                return ipaddress.IPv4Address((numbers[0] << 24) | numbers[1]), True
+        elif len(numbers) == 1 and 0 <= numbers[0] <= 0xFFFFFFFF:
+            return ipaddress.IPv4Address(numbers[0]), True
+    except (ValueError, OverflowError):
+        pass
+    return None, True
+
+
+def _parse_ip_literal(host: str) -> Tuple[Optional[ipaddress._BaseAddress], bool]:  # type: ignore[attr-defined]
+    candidate = host.strip()
+    if candidate.startswith("[") and candidate.endswith("]"):
+        candidate = candidate[1:-1]
+    try:
+        return ipaddress.ip_address(candidate), True
     except ValueError:
         pass
-    try:
-        if candidate.isdigit():
-            number = int(candidate, 10)
-            if 0 <= number <= 0xFFFFFFFF:
-                return ipaddress.ip_address(number)
-        if candidate.lower().startswith("0x"):
-            number = int(candidate, 16)
-            if 0 <= number <= 0xFFFFFFFF:
-                return ipaddress.ip_address(number)
-    except (ValueError, OverflowError):
-        return None
-    parts = candidate.split(".")
-    if 1 < len(parts) < 4 and all(part.isdigit() for part in parts):
-        try:
-            numbers = [int(part, 10) for part in parts]
-            if all(0 <= part <= 255 for part in numbers[:-1]) and 0 <= numbers[-1] <= 256 ** (5 - len(parts)) - 1:
-                value = 0
-                for part in numbers[:-1]:
-                    value = (value << 8) | part
-                value = (value << (8 * (4 - len(parts) + 1))) | numbers[-1]
-                return ipaddress.ip_address(value)
-        except (ValueError, OverflowError):
-            return None
-    return None
+    return _parse_numeric_ipv4(candidate)
 
 
 def _host_is_internal(host: str) -> bool:
     normalized = host.rstrip(".").lower()
     if not normalized:
         return True
-    address = _parse_ip_literal(normalized)
+    address, ip_like = _parse_ip_literal(normalized)
     if address is not None:
         return _ip_is_dangerous(address)
+    if ip_like:
+        return True
     if normalized == "localhost" or normalized.endswith(_INTERNAL_SUFFIXES):
         return True
     if "." not in normalized:
@@ -660,16 +947,40 @@ def _host_is_internal(host: str) -> bool:
     return False
 
 
+def _bad_uri_characters(uri: str) -> bool:
+    if any(ord(character) < 0x21 or ord(character) == 0x7F for character in uri):
+        return True
+    if "\\" in uri:
+        return True
+    hex_digits = set("0123456789abcdefABCDEF")
+    index = 0
+    while index < len(uri):
+        if uri[index] != "%":
+            index += 1
+            continue
+        if index + 2 >= len(uri) or uri[index + 1] not in hex_digits or uri[index + 2] not in hex_digits:
+            return True
+        value = int(uri[index + 1:index + 3], 16)
+        if value < 0x20 or value == 0x7F:
+            return True
+        index += 3
+    return False
+
+
 def _url_risk(uri: str) -> Tuple[bool, bool, str, str]:
     """Return ssrf, cleartext, scheme, host for one URI without retaining the URI."""
-    if not uri:
+    if not uri or _bad_uri_characters(uri):
         return True, False, "", ""
     try:
         parts = urlsplit(uri)
+        host = (parts.hostname or "").rstrip(".").lower()
+        port = parts.port
     except ValueError:
         return True, False, "", ""
+    del port
     scheme = parts.scheme.lower()
-    host = (parts.hostname or "").rstrip(".").lower()
+    if parts.username is not None or parts.password is not None or "%" in host:
+        return True, scheme in ("http", "ldap", "ftp"), scheme, host
     cleartext = scheme in ("http", "ldap", "ftp")
     ssrf = _host_is_internal(host)
     if scheme not in ("http", "https", "ldap"):
@@ -679,6 +990,8 @@ def _url_risk(uri: str) -> Tuple[bool, bool, str, str]:
 
 def _valid_dns_name(name: str) -> bool:
     if not name or len(name) > 253 or "\x00" in name:
+        return False
+    if all(character.isdigit() or character == "." for character in name):
         return False
     if name.startswith("*."):
         remainder = name[2:]
@@ -705,9 +1018,6 @@ def _dangerous_wildcard(name: str) -> bool:
     if not suffix or "." not in suffix:
         return True
     if suffix in _MULTI_PART_PUBLIC_SUFFIXES:
-        return True
-    labels = suffix.split(".")
-    if len(labels) >= 2 and ".".join(labels[-2:]) in _MULTI_PART_PUBLIC_SUFFIXES:
         return True
     if suffix.endswith(_INTERNAL_SUFFIXES) or suffix == "localhost":
         return True
@@ -963,6 +1273,16 @@ def _audit_constraints(info: CertificateInfo, policy: PemPolicy, findings: List[
             "critical",
             details={"oid": oid},
         )
+    for extension in info.extensions:
+        if extension.critical and extension.oid not in _PROCESSED_EXTENSION_OIDS:
+            _add_finding(
+                findings,
+                policy,
+                ERROR["X509_CRITICAL_EXTENSION_UNKNOWN"],
+                "certificate contains an unprocessed critical extension",
+                "critical",
+                details={"oid": extension.oid},
+            )
     if expect_leaf:
         if info.is_ca:
             _add_finding(
@@ -1006,6 +1326,76 @@ def _audit_constraints(info: CertificateInfo, policy: PemPolicy, findings: List[
             "critical",
         )
 
+
+def _audit_key_usage_extensions(info: CertificateInfo, policy: PemPolicy, findings: List[PemCageFinding], expect_leaf: bool) -> None:
+    key_bits = frozenset(_KEY_USAGE_NAMES.index(name) for name in info.key_usage)
+    if info.extended_key_usage_present and expect_leaf:
+        purposes = set(info.extended_key_usage)
+        if OID_ANY_EXTENDED_KEY_USAGE in purposes:
+            _add_finding(
+                findings,
+                policy,
+                ERROR["X509_EXT_KEY_USAGE_MISUSE"],
+                "leaf certificate asserts anyExtendedKeyUsage",
+                "critical",
+            )
+        if not (purposes & {OID_TLS_SERVER_AUTH, OID_TLS_CLIENT_AUTH}):
+            _add_finding(
+                findings,
+                policy,
+                ERROR["X509_EXT_KEY_USAGE_MISUSE"],
+                "leaf certificate ExtendedKeyUsage does not permit TLS client or server authentication",
+                "critical",
+                details={"extended_key_usage": info.extended_key_usage},
+            )
+
+    if not info.key_usage_present:
+        if not expect_leaf:
+            _add_finding(
+                findings,
+                policy,
+                ERROR["X509_KEY_USAGE_MISUSE"],
+                "CA certificate does not assert keyCertSign in a KeyUsage extension",
+                "critical",
+            )
+        return
+    if expect_leaf:
+        if key_bits & frozenset((5, 6)):
+            _add_finding(
+                findings,
+                policy,
+                ERROR["X509_KEY_USAGE_MISUSE"],
+                "leaf certificate key usage asserts CA-only signing bits",
+                "critical",
+                details={"key_usage": info.key_usage},
+            )
+        if not key_bits or not (key_bits & _TLS_LEAF_KEY_USAGE_BITS):
+            _add_finding(
+                findings,
+                policy,
+                ERROR["X509_KEY_USAGE_MISUSE"],
+                "leaf certificate key usage does not permit a TLS authentication operation",
+                "critical",
+                details={"key_usage": info.key_usage},
+            )
+    else:
+        if 5 not in key_bits:
+            _add_finding(
+                findings,
+                policy,
+                ERROR["X509_KEY_USAGE_MISUSE"],
+                "CA certificate does not assert keyCertSign in KeyUsage",
+                "critical",
+                details={"key_usage": info.key_usage},
+            )
+        if not info.key_usage_critical:
+            _add_finding(
+                findings,
+                policy,
+                ERROR["X509_KEY_USAGE_MISUSE"],
+                "CA KeyUsage extension is not critical",
+                "high",
+            )
 
 def _audit_san(info: CertificateInfo, policy: PemPolicy, findings: List[PemCageFinding], expect_leaf: bool) -> None:
     if expect_leaf and policy.require_san and not info.san_dns and not info.san_ips:
@@ -1152,6 +1542,7 @@ def audit_certificate(
     _audit_signature_key_consistency(info, active_policy, findings)
     _audit_validity(info, active_policy, findings, leaf)
     _audit_constraints(info, active_policy, findings, leaf)
+    _audit_key_usage_extensions(info, active_policy, findings, leaf)
     _audit_san(info, active_policy, findings, leaf)
     _audit_url_extensions(info, active_policy, findings)
     safe = not findings
@@ -1192,28 +1583,49 @@ def audit_chain(sources: Sequence[object], *, policy: Optional[PemPolicy] = None
             tuple(),
         )
     try:
-        chain_sources = tuple(sources)
-    except TypeError:
+        iterator = iter(sources)
+    except Exception:
         return ChainAuditReport(
             False,
             (PemCageFinding(ERROR["INVALID_INPUT"], "chain input must be a sequence of certificates", "critical"),),
             tuple(),
         )
+    buffered = []
+    exceeded_chain_length = False
+    try:
+        while len(buffered) < active_policy.max_chain_length:
+            try:
+                buffered.append(next(iterator))
+            except StopIteration:
+                break
+        if len(buffered) == active_policy.max_chain_length:
+            try:
+                next(iterator)
+                exceeded_chain_length = True
+            except StopIteration:
+                pass
+    except Exception:
+        return ChainAuditReport(
+            False,
+            (PemCageFinding(ERROR["INVALID_INPUT"], "chain input iterator failed", "critical"),),
+            tuple(),
+        )
+    chain_sources = tuple(buffered)
     findings: List[PemCageFinding] = []
     certificates: List[CertificateInfo] = []
     if not chain_sources:
         _add_finding(findings, active_policy, ERROR["X509_MALFORMED"], "certificate chain is empty", "critical")
         return ChainAuditReport(False, tuple(findings), tuple())
-    if len(chain_sources) > active_policy.max_chain_length:
+    if exceeded_chain_length:
         _add_finding(
             findings,
             active_policy,
             ERROR["MAX_CHAIN_LENGTH"],
             "certificate chain exceeds max_chain_length",
             "critical",
-            details={"length": len(chain_sources), "limit": active_policy.max_chain_length},
+            details={"limit": active_policy.max_chain_length},
         )
-    for index, source in enumerate(chain_sources[:active_policy.max_chain_length]):
+    for index, source in enumerate(chain_sources):
         report = audit_certificate(source, policy=active_policy, expect_leaf=(index == 0))
         if report.certificate is not None:
             certificates.append(report.certificate)
@@ -1269,7 +1681,7 @@ def audit_chain(sources: Sequence[object], *, policy: Optional[PemPolicy] = None
                 "leaf certificate is self-signed",
                 "critical",
             )
-    decoded_count_matches = len(certificates) == len(chain_sources[:active_policy.max_chain_length])
+    decoded_count_matches = len(certificates) == len(chain_sources)
     if decoded_count_matches:
         for index in range(len(certificates) - 1):
             current = certificates[index]
@@ -1283,7 +1695,7 @@ def audit_chain(sources: Sequence[object], *, policy: Optional[PemPolicy] = None
                     "critical",
                     details={"chain_index": index},
                 )
-    if decoded_count_matches and len(chain_sources) <= active_policy.max_chain_length and certificates:
+    if decoded_count_matches and not exceeded_chain_length and certificates:
         last = certificates[-1]
         if last.issuer_der != last.subject_der and not active_policy.allow_incomplete_chain:
             _add_finding(

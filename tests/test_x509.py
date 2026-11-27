@@ -75,9 +75,9 @@ class TestX509Core(unittest.TestCase):
         report = self.audit(pem_encode(default_leaf()).encode("ascii"))
         self.assertTrue(report.safe)
 
-    def test_valid_leading_whitespace_pem_bytes_is_safe(self):
+    def test_leading_whitespace_pem_bytes_is_rejected(self):
         report = self.audit(("\n \t" + pem_encode(default_leaf())).encode("ascii"))
-        self.assertTrue(report.safe)
+        self.assertFalse(report.safe)
 
     def test_valid_leaf_memoryview_der_is_safe(self):
         report = self.audit(memoryview(default_leaf()))

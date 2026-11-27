@@ -152,7 +152,7 @@ def _parse_block(
         line_number = index + 1
         if ending == "\r":
             raise PemCageError(ERROR["PEM_NONCANONICAL_LINE"], "PEM uses a bare carriage return line ending", offset)
-        boundary_body = body.strip(" \t")
+        boundary_body = body
         if boundary_body.startswith("-----BEGIN"):
             raise PemCageError(ERROR["PEM_NESTED_BEGIN"], "a nested BEGIN marker appears inside a PEM block", offset)
         if boundary_body.startswith("-----END"):
@@ -230,7 +230,7 @@ def parse_pem(source: object, *, policy: Optional[PemPolicy] = None) -> PemParse
             raise PemCageError(ERROR["PEM_NONCANONICAL_LINE"], "PEM uses a bare carriage return line ending", offset)
         if ending:
             newline_styles.add(ending)
-        boundary_body = body.strip(" \t")
+        boundary_body = body
         begin_match = _BEGIN_RE.fullmatch(boundary_body)
         if begin_match is not None:
             if len(blocks) >= active_policy.max_blocks:
@@ -248,10 +248,8 @@ def parse_pem(source: object, *, policy: Optional[PemPolicy] = None) -> PemParse
             raise PemCageError(ERROR["PEM_MALFORMED_BEGIN"], "PEM BEGIN marker is malformed", offset)
         if boundary_body.startswith("-----END"):
             raise PemCageError(ERROR["PEM_OUTSIDE_TEXT"], "PEM END marker appears outside a block", offset)
-        if _outside_text(body):
-            raise PemCageError(ERROR["PEM_OUTSIDE_TEXT"], "non-whitespace text appears outside PEM boundaries", offset)
-        if any(character not in _ASCII_OUTSIDE_WHITESPACE for character in body):
-            raise PemCageError(ERROR["PEM_OUTSIDE_TEXT"], "hidden unicode whitespace appears outside PEM boundaries", offset)
+        if body or ending:
+            raise PemCageError(ERROR["PEM_OUTSIDE_TEXT"], "data or whitespace appears outside PEM boundaries", offset)
         index += 1
     if len(newline_styles) > 1:
         raise PemCageError(ERROR["PEM_NONCANONICAL_LINE"], "PEM input mixes line ending styles")
